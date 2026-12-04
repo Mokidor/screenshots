@@ -12,13 +12,14 @@
 - **双引擎全场景覆盖**：
   1. **实时浏览器 DOM 像素级框选**（[`pw_annotate.py`](./skills/annotated-screenshot/scripts/pw_annotate.py) & [`dom_highlight.mjs`](./skills/annotated-screenshot/scripts/dom_highlight.mjs)）：
      - 原生适配 **Playwright（同步/异步）**、**`ego-browser`**、**`agent-browser`**。
-     - 内置 **Ant Design (v3/v4/v5)** 与 **Element UI / Element Plus** 报错 Toast、右上角通知、确认弹窗、气泡确认框与表单红字校验自动探测器（`auto_detect=True`）。
-     - 支持直观简写语法：`field=字段名`（自动合并框选 Label + 输入控件 + 校验文案）、`row=行内标识`（自动合并固定列整行）、`text=可见文本` 以及任意 CSS 选择器，且支持自动穿透子 `iframe` 换算坐标。
+     - 支持 **开放 Shadow DOM 穿透**、Playwright 伪类链（`:visible`、`:has-text()`）、中日韩双字按钮插空格自动容错（如 `"text=保存"` 自动命中 `"保 存"`）与多层弹窗置顶选取。
+     - 内置 **Ant Design (v3/v4/v5)** 与 **Element UI / Element Plus** 报错 Toast、右上角通知、确认弹窗、气泡确认框与表单红字校验自动探测器（`auto_detect=True`，带 `max_boxes` 防满屏过载保护）。
+     - 支持丰富简写语法：`field=字段名`、`row=行内标识`、`text=可见文本`、`section=区块标题`、`box=x,y,w,h`、`{"union": [...]}` 多元素合并外接框及单轮 `fallback_targets` 兜底（自动过滤 `body`/`html` 全屏无效框）。
   2. **已有 PNG/JPG 截图离线事后补标**（[`annotate_image.py`](./skills/annotated-screenshot/scripts/annotate_image.py)）：
      - 无需启动浏览器，直接对已有截图或桌面应用截图补打红框。
      - **离线 2x 超分中文/英文 OCR 定位**（Windows 直接调用系统内置 `Windows.Media.Ocr` 零额外依赖，macOS/Linux 自动回退 `rapidocr_onnxruntime`），内置 `0/O` 容错与字符级子框插值。
      - **OpenCV 视觉异常检测（`--auto-error`）**：自动识别画面中的顶部报错悬浮卡片与红字表单校验文本。
-     - **批量清单模式（`--batch manifest.json`）**：单次命令批量处理多张截图。
+     - **批量清单与全目录质检（`--batch` & `--verify`）**：单次命令批量标注多张截图，或一键校验全目录截图分辨率、非白屏像素标准差与红框连通域。
 - **工程级视觉细节**：
   - **高对比双层描边**：`4px` 鲜红主框（`#FF1E1E`）+ `2px` 白色高对比外衬，在深色导航栏、灰色遮罩及文档/表格缩略图中依然清晰醒目。
   - **碰撞规避外置角标求解器**：启用文字标签或序号引导时，自动按 `右侧空白 -> 右上 -> 右下 -> 左上 -> 左下` 探测无碰撞位置，绝不压盖原文或相邻红框。
@@ -103,6 +104,9 @@ python skills/annotated-screenshot/scripts/annotate_image.py \
 
 # 批量处理多张截图
 python skills/annotated-screenshot/scripts/annotate_image.py --batch manifest.json
+
+# 一键质检全目录截图（校验 1920x1080 尺寸、非白屏方差、红框连通域 >= 1）
+python skills/annotated-screenshot/scripts/annotate_image.py --verify screenshots/ --expect-size 1920x1080
 ```
 
 ---

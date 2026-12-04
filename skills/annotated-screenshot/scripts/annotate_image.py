@@ -577,11 +577,115 @@ def annotate_single_file(
         stroke_width=stroke_width,
         numbered=numbered,
     )
+    metrics = compute_image_metrics(output_path)
     return {
         "input": str(input_path),
         "output": str(output_path),
         "count": len(drawn),
         "boxes": drawn,
+        **metrics,
+    }
+
+
+def compute_image_metrics(image_path: Path) -> Dict[str, Any]:
+    """Compute zero-LLM-token quality metrics: dimensions, blank check, red pixels & box components."""
+    file_bytes = image_path.stat().st_size if image_path.exists() else 0
+    try:
+        import cv2
+        import numpy as np
+
+        raw = np.fromfile(str(image_path), dtype=np.uint8)
+        bgr = cv2.imdecode(raw, cv2.IMREAD_COLOR)
+        if bgr is not None:
+            h, w = bgr.shape[:2]
+            gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+            std_val = round(float(np.std(gray)), 2)
+            # Vivid red border mask (BGR: R>=210, G<=65, B<=65)
+            red_mask = ((bgr[:, :, 2] >= 210) & (bgr[:, :, 1] <= 65) & (bgr[:, :, 0] <= 65)).astype(np.uint8)
+            red_px = int(np.count_nonzero(red_mask))
+            num_labels, _, stats, _ = cv2.connectedComponentsWithStats(red_mask, connectivity=8)
+            box_comps = 0
+            for lbl_idx in range(1, num_labels):
+                cw = int(stats[lbl_idx, cv2.CC_STAT_WIDTH])
+                ch = int(stats[lbl_idx, cv2.CC_STAT_HEIGHT])
+                area = int(stats[lbl_idx, cv2.CC_STAT_AREA])
+                if cw >= 18 and ch >= 14 and area >= 80:
+                    box_comps += 1
+            return {
+                "image_size": [w, h],
+                "file_bytes": file_bytes,
+                "pixel_std": std_val,
+                "is_blank": std_val < 6.0,
+                "red_pixels": red_px,
+                "red_box_components": box_comps,
+            }
+    except Exception:
+        pass
+
+    with Image.open(image_path) as im:
+        rgb = im.convert("RGB")
+        w, h = rgb.size
+        px = rgb.load()
+        vals: List[int] = []
+        red_cnt = 0
+        for y in range(0, h, 2):
+            for x in range(0, w, 2):
+                r, g, b = px[x, y]
+                vals.append((r + g + b) // 3)
+                if r >= 210 and g <= 65 and b <= 65:
+                    red_cnt += 4
+        mean = sum(vals) / max(1, len(vals))
+        var = sum((v - mean) ** 2 for v in vals) / max(1, len(vals))
+        std_val = round(var ** 0.5, 2)
+        return {
+            "image_size": [w, h],
+            "file_bytes": file_bytes,
+            "pixel_std": std_val,
+            "is_blank": std_val < 6.0,
+            "red_pixels": red_cnt,
+            "red_box_components": 1 if red_cnt >= 200 else 0,
+        }
+
+
+def verify_screenshots(
+    target_path: Path,
+    pattern: str = "*.png",
+    expect_size: Optional[Tuple[int, int]] = None,
+    require_red_box: bool = True,
+) -> Dict[str, Any]:
+    """Batch audit screenshot files for resolution, non-blank content, and red-box presence."""
+    if target_path.is_file():
+        files = [target_path]
+    elif target_path.is_dir():
+        files = sorted(target_path.glob(pattern))
+    else:
+        raise FileNotFoundError(f"Verify target not found: {target_path}")
+
+    items: List[Dict[str, Any]] = []
+    failures: List[Dict[str, Any]] = []
+    for fp in files:
+        m = compute_image_metrics(fp)
+        issues: List[str] = []
+        if m["file_bytes"] < 3000:
+            issues.append(f"file_too_small({m['file_bytes']}B)")
+        if expect_size and (m["image_size"][0] != expect_size[0] or m["image_size"][1] != expect_size[1]):
+            issues.append(f"size_mismatch({m['image_size'][0]}x{m['image_size'][1]}!={expect_size[0]}x{expect_size[1]})")
+        if m["is_blank"]:
+            issues.append(f"blank_or_uniform(std={m['pixel_std']})")
+        if require_red_box and (m["red_box_components"] < 1 or m["red_pixels"] < 150):
+            issues.append(f"missing_red_box(red_px={m['red_pixels']},comps={m['red_box_components']})")
+        rec = {"file": fp.name, "path": str(fp), "ok": len(issues) == 0, "issues": issues, **m}
+        items.append(rec)
+        if issues:
+            failures.append(rec)
+
+    return {
+        "total": len(items),
+        "passed": len(items) - len(failures),
+        "failed": len(failures),
+        "all_ok": len(failures) == 0 and len(items) > 0,
+        "failures": failures,
+        "items": items,
     }
 
 
@@ -603,8 +707,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--case-sensitive", action="store_true", help="Case-sensitive OCR matching")
     parser.add_argument("--first-only", action="store_true", help="Only frame first match per --text/--regex query")
     parser.add_argument("--batch", help="Path to JSON batch manifest [{'input':..., 'output':..., 'texts':[...], 'boxes':[...], 'auto_error':bool}]")
+    parser.add_argument("--verify", help="Verify a screenshot file or directory (resolution, non-blank std, red-box presence)")
+    parser.add_argument("--pattern", default="*.png", help="Glob pattern when --verify points to a directory (default: *.png)")
+    parser.add_argument("--expect-size", default="1920x1080", help="Expected WxH for --verify (pass 'any' to skip size check)")
+    parser.add_argument("--allow-unboxed", action="store_true", help="Do not fail --verify when no red box is present")
 
     args = parser.parse_args(argv)
+
+    if args.verify:
+        exp_sz: Optional[Tuple[int, int]] = None
+        if args.expect_size and args.expect_size.lower() != "any":
+            w_s, h_s = args.expect_size.lower().split("x", 1)
+            exp_sz = (int(w_s), int(h_s))
+        report = verify_screenshots(
+            target_path=Path(args.verify),
+            pattern=args.pattern,
+            expect_size=exp_sz,
+            require_red_box=not args.allow_unboxed,
+        )
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report["all_ok"] else 1
 
     if args.batch:
         manifest_path = Path(args.batch)

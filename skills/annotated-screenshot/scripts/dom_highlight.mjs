@@ -1,13 +1,14 @@
 /**
  * Universal DOM Red-Box Highlight Helper for ego-browser, agent-browser, CDP & Playwright.
  *
- * Works with:
- * - Ant Design v3 / v4 / v5 (.ant-message, .ant-notification, .ant-modal, .ant-form-item, .ant-popover)
- * - Element UI / Element Plus (.el-message, .el-notification, .el-message-box, .el-form-item, .el-popconfirm)
- * - Custom CSS selectors, text=... matchers, field=<表单项名>, row=<表格行关键字>
- *
- * Renders a top-level position:fixed SVG overlay (#__qa_redbox_overlay__) at z-index 2147483647
- * so parent overflow:hidden NEVER clips red boxes, and cleans up cleanly after screenshot.
+ * Capabilities:
+ * - Deep Shadow DOM traversal (pierces open shadowRoot automatically)
+ * - Smart selector engine supporting Playwright-style `:visible` and `:has-text('...')` chains
+ * - CJK inter-character whitespace normalization (matches Ant Design "保 存" via "text=保存")
+ * - Shorthands: `field=<Label>`, `row=<RowKey>`, `text=<Snippet>`, `section=<Title>`,
+ *   `box=x,y,w,h[:label]`, and `{"union": [...], "label": "..."}`
+ * - Topmost active overlay selection for stacked Modals / Drawers / Popovers
+ * - Single-pass `fallbackTargets`, full-viewport `body` box rejection, and `maxBoxes` cap
  */
 
 export const BROWSER_HIGHLIGHT_FN_SOURCE = `(options = {}) => {
@@ -22,10 +23,12 @@ export const BROWSER_HIGHLIGHT_FN_SOURCE = `(options = {}) => {
   const vh = window.innerHeight || document.documentElement.clientHeight || 1080;
   const pad = typeof options.padding === "number" ? options.padding : 6;
   const strokeWidth = typeof options.strokeWidth === "number" ? options.strokeWidth : 3.5;
+  const maxBoxes = typeof options.maxBoxes === "number" && options.maxBoxes > 0 ? options.maxBoxes : 5;
   const color = options.color || "#FF1E1E";
   const showLabels = Boolean(options.showLabels);
   const presets = Array.isArray(options.presets) ? options.presets : (options.autoDetect ? ["errors", "prompts"] : []);
   const targets = Array.isArray(options.targets) ? options.targets : [];
+  const fallbackTargets = Array.isArray(options.fallbackTargets) ? options.fallbackTargets : [];
 
   const ERROR_SELECTORS = [
     ".ant-message-notice .ant-message-error",
@@ -52,6 +55,7 @@ export const BROWSER_HIGHLIGHT_FN_SOURCE = `(options = {}) => {
     ".ant-message-notice-content",
     ".ant-notification-notice",
     ".ant-popover:not(.ant-popover-hidden) .ant-popover-content",
+    ".ant-popover:not(.ant-popover-hidden) .ant-popover-inner",
     ".ant-popconfirm .ant-popover-content",
     ".ant-modal-confirm .ant-modal-content",
     ".ant-alert-warning",
@@ -66,8 +70,10 @@ export const BROWSER_HIGHLIGHT_FN_SOURCE = `(options = {}) => {
     ".el-alert--info"
   ];
 
+  const OVERLAY_CONTAINER_RE = /modal-content|drawer-content|pro-drawer|popover-inner|popover-content|select-dropdown|cascader-dropdown|picker-dropdown|el-dialog|el-message-box|el-drawer/i;
+
   function isVisible(el) {
-    if (!el || !(el instanceof Element)) return false;
+    if (!el || !(el instanceof Element) || el.id === OVERLAY_ID) return false;
     const style = window.getComputedStyle(el);
     if (!style || style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity || "1") < 0.05) {
       return false;
@@ -76,6 +82,224 @@ export const BROWSER_HIGHLIGHT_FN_SOURCE = `(options = {}) => {
     if (r.width < 4 || r.height < 4) return false;
     if (r.bottom < 0 || r.right < 0 || r.top > vh || r.left > vw) return false;
     return true;
+  }
+
+  function isFullPageContainer(rect) {
+    return rect.width >= vw * 0.94 && rect.height >= vh * 0.90;
+  }
+
+  function normText(s) {
+    return (s || "").replace(/\\s+/g, " ").trim();
+  }
+
+  // Collapse spaces between CJK characters so "保存" matches Ant Design's "保 存"
+  function normMatch(s) {
+    let out = normText(s);
+    const cjkSpace = /([\\u3400-\\u9fff\\uf900-\\ufaff])\\s+([\\u3400-\\u9fff\\uf900-\\ufaff])/g;
+    out = out.replace(cjkSpace, "$1$2").replace(cjkSpace, "$1$2");
+    return out.toLowerCase();
+  }
+
+  // Collect all elements including open Shadow DOM subtrees
+  function collectAllElements(root) {
+    const out = [];
+    const stack = [root || document.body || document.documentElement];
+    while (stack.length) {
+      const cur = stack.pop();
+      if (!cur) continue;
+      if (cur instanceof Element && cur.id === OVERLAY_ID) continue;
+      if (cur instanceof Element) out.push(cur);
+      if (cur instanceof Element && cur.shadowRoot) {
+        stack.push(cur.shadowRoot);
+      }
+      const children = cur.children;
+      if (children && children.length) {
+        for (let i = children.length - 1; i >= 0; i--) {
+          stack.push(children[i]);
+        }
+      }
+    }
+    return out;
+  }
+
+  let cachedAllEls = null;
+  function getAllEls() {
+    if (!cachedAllEls) cachedAllEls = collectAllElements(document.body || document.documentElement);
+    return cachedAllEls;
+  }
+
+  function queryDeep(root, css) {
+    const res = [];
+    const trimmed = css.trim();
+    if (!trimmed) return res;
+    const roots = [root || document];
+    const seenRoots = new Set();
+    while (roots.length) {
+      const r = roots.shift();
+      if (!r || seenRoots.has(r)) continue;
+      seenRoots.add(r);
+      try {
+        for (const el of r.querySelectorAll(trimmed)) {
+          if (el.id !== OVERLAY_ID) res.push(el);
+        }
+      } catch (e) {}
+      const walkerRoot = r instanceof Document ? r.documentElement : r;
+      if (walkerRoot) {
+        const stack = [walkerRoot];
+        while (stack.length) {
+          const n = stack.pop();
+          if (!n) continue;
+          if (n.shadowRoot && !seenRoots.has(n.shadowRoot)) {
+            roots.push(n.shadowRoot);
+          }
+          if (n.children) {
+            for (let i = 0; i < n.children.length; i++) stack.push(n.children[i]);
+          }
+        }
+      }
+    }
+    return res;
+  }
+
+  // Parse Playwright-like selector chains containing :visible or :has-text('...')
+  function querySmart(selector) {
+    // Handle comma-separated selector unions outside quotes/parens
+    const topParts = [];
+    let depth = 0, quote = "", buf = "";
+    for (let i = 0; i < selector.length; i++) {
+      const ch = selector[i];
+      if (quote) {
+        buf += ch;
+        if (ch === quote && selector[i - 1] !== "\\\\") quote = "";
+      } else if (ch === "'" || ch === '"') {
+        quote = ch;
+        buf += ch;
+      } else if (ch === "(" || ch === "[") {
+        depth++;
+        buf += ch;
+      } else if (ch === ")" || ch === "]") {
+        depth = Math.max(0, depth - 1);
+        buf += ch;
+      } else if (ch === "," && depth === 0) {
+        if (buf.trim()) topParts.push(buf.trim());
+        buf = "";
+      } else {
+        buf += ch;
+      }
+    }
+    if (buf.trim()) topParts.push(buf.trim());
+    if (topParts.length > 1) {
+      const seen = new Set();
+      const merged = [];
+      for (const p of topParts) {
+        for (const el of querySmart(p)) {
+          if (!seen.has(el)) {
+            seen.add(el);
+            merged.push(el);
+          }
+        }
+      }
+      return merged;
+    }
+
+    const single = topParts[0] || "";
+    if (!single) return [];
+
+    // Fast path: standard CSS without Playwright extensions
+    if (!single.includes(":visible") && !single.includes(":has-text(") && !single.includes(">>")) {
+      return queryDeep(document, single).filter(isVisible);
+    }
+
+    // Split on Playwright '>>' combinator or whitespace after :visible / :has-text(...)
+    const normalized = single.replace(/\\s*>>\\s*/g, " >> ");
+    const steps = [];
+    let sDepth = 0, sQuote = "", sBuf = "";
+    for (let i = 0; i < normalized.length; i++) {
+      const ch = normalized[i];
+      if (sQuote) {
+        sBuf += ch;
+        if (ch === sQuote && normalized[i - 1] !== "\\\\") sQuote = "";
+      } else if (ch === "'" || ch === '"') {
+        sQuote = ch;
+        sBuf += ch;
+      } else if (ch === "(" || ch === "[") {
+        sDepth++;
+        sBuf += ch;
+      } else if (ch === ")" || ch === "]") {
+        sDepth = Math.max(0, sDepth - 1);
+        sBuf += ch;
+      } else if (sDepth === 0 && normalized.slice(i, i + 4) === " >> ") {
+        if (sBuf.trim()) steps.push(sBuf.trim());
+        sBuf = "";
+        i += 3;
+      } else if (sDepth === 0 && ch === " " && (sBuf.endsWith(":visible") || sBuf.endsWith(")"))) {
+        if (sBuf.trim()) steps.push(sBuf.trim());
+        sBuf = "";
+      } else {
+        sBuf += ch;
+      }
+    }
+    if (sBuf.trim()) steps.push(sBuf.trim());
+
+    let currentScopes = [document];
+    for (const step of steps) {
+      if (step.startsWith("text=")) {
+        const needle = normMatch(step.slice(5).replace(/^['"]|['"]$/g, ""));
+        const next = [];
+        for (const sc of currentScopes) {
+          for (const el of collectAllElements(sc === document ? document.body : sc)) {
+            if (isVisible(el) && normMatch(el.innerText || el.textContent || "").includes(needle)) {
+              next.push(el);
+            }
+          }
+        }
+        currentScopes = next;
+        continue;
+      }
+
+      const needVisible = step.includes(":visible");
+      const hasTextMatches = [];
+      let baseCss = step.replace(/:visible/g, "");
+      baseCss = baseCss.replace(/:has-text\\(\\s*(['"]?)([\\s\\S]*?)\\1\\s*\\)/g, (_, _q, txt) => {
+        hasTextMatches.push(normMatch(txt));
+        return "";
+      });
+      // Also handle :has(label:has-text('...'))
+      baseCss = baseCss.replace(/:has\\(\\s*([a-zA-Z0-9_.*#-]+)?\\s*:has-text\\(\\s*(['"]?)([\\s\\S]*?)\\2\\s*\\)\\s*\\)/g, (_, childSel, _q, txt) => {
+        hasTextMatches.push({ childSel: childSel || "*", text: normMatch(txt) });
+        return "";
+      });
+      baseCss = baseCss.trim() || "*";
+
+      const stepHits = [];
+      const seenStep = new Set();
+      for (const sc of currentScopes) {
+        for (const el of queryDeep(sc, baseCss)) {
+          if (seenStep.has(el)) continue;
+          if ((needVisible || true) && !isVisible(el)) continue;
+          let ok = true;
+          for (const cond of hasTextMatches) {
+            if (typeof cond === "string") {
+              const elTxt = normMatch(el.innerText || el.value || el.textContent || "");
+              if (!elTxt.includes(cond)) { ok = false; break; }
+            } else if (cond && cond.text) {
+              const subs = queryDeep(el, cond.childSel);
+              if (!subs.some((s) => normMatch(s.innerText || s.textContent || "").includes(cond.text))) {
+                ok = false;
+                break;
+              }
+            }
+          }
+          if (ok) {
+            seenStep.add(el);
+            stepHits.push(el);
+          }
+        }
+      }
+      currentScopes = stepHits;
+      if (!currentScopes.length) break;
+    }
+    return currentScopes.filter((el) => el instanceof Element && isVisible(el));
   }
 
   function promoteToastOrField(el, category) {
@@ -91,37 +315,31 @@ export const BROWSER_HIGHLIGHT_FN_SOURCE = `(options = {}) => {
     return el;
   }
 
-  function normText(s) {
-    return (s || "").replace(/\\s+/g, " ").trim();
-  }
-
   function findByText(needle) {
-    const clean = needle.trim();
+    const clean = normMatch(needle);
     if (!clean) return [];
     const candidates = [];
-    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT);
-    let node = walker.currentNode;
-    while (node) {
-      if (node.id !== OVERLAY_ID && isVisible(node)) {
-        const tag = node.tagName.toLowerCase();
-        if (!["html", "body", "script", "style", "svg", "main", "section"].includes(tag)) {
-          const txt = normText(node.innerText || node.textContent || "");
-          const val = (node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement) ? normText(node.value) : "";
-          if ((txt && txt.includes(clean)) || (val && val.includes(clean))) {
-            const r = node.getBoundingClientRect();
-            if (r.width <= vw * 0.92 && r.height <= vh * 0.65) {
-              candidates.push({ el: node, area: r.width * r.height, txtLen: (txt || val).length });
-            }
-          }
+    for (const node of getAllEls()) {
+      if (!isVisible(node)) continue;
+      const tag = node.tagName.toLowerCase();
+      if (["html", "body", "script", "style", "svg", "main"].includes(tag)) continue;
+      const rawTxt = normText(node.innerText || node.textContent || "");
+      const val = (node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement) ? normText(node.value) : "";
+      const mTxt = normMatch(rawTxt);
+      const mVal = normMatch(val);
+      if ((mTxt && mTxt.includes(clean)) || (mVal && mVal.includes(clean))) {
+        const r = node.getBoundingClientRect();
+        if (!isFullPageContainer(r) && r.width <= vw * 0.92 && r.height <= vh * 0.65) {
+          const exactBonus = (mTxt === clean || mVal === clean) ? 0 : 1;
+          candidates.push({ el: node, exactBonus, area: r.width * r.height, txtLen: (rawTxt || val).length });
         }
       }
-      node = walker.nextNode();
     }
-    candidates.sort((a, b) => a.txtLen - b.txtLen || a.area - b.area);
+    candidates.sort((a, b) => a.exactBonus - b.exactBonus || a.txtLen - b.txtLen || a.area - b.area);
     if (!candidates.length) return [];
     const best = candidates[0].el;
     const interactive = best.closest(
-      ".ant-message-notice-content, .ant-notification-notice, .el-message, .ant-btn, .el-button, .ant-tag, .el-tag, td, th, .ant-form-item-control-input, .el-input, .ant-select"
+      ".ant-message-notice-content, .ant-notification-notice, .el-message, .ant-btn, button, .el-button, .ant-tag, .el-tag, td, th, .ant-form-item-control-input, .el-input, .ant-select, .ant-tabs-tab"
     );
     if (interactive && isVisible(interactive)) {
       const ir = interactive.getBoundingClientRect();
@@ -131,15 +349,16 @@ export const BROWSER_HIGHLIGHT_FN_SOURCE = `(options = {}) => {
   }
 
   function findByFieldLabel(labelName) {
-    const clean = labelName.trim().replace(/[:：\\s]+$/, "");
+    const clean = normMatch(labelName.replace(/^\\*\\s*/, "").replace(/[:：\\s]+$/, ""));
     if (!clean) return [];
-    const labels = Array.from(document.querySelectorAll(
+    const labels = queryDeep(
+      document,
       ".ant-form-item-label, .el-form-item__label, label, .form-label, th, .ant-descriptions-item-label"
-    ));
+    );
     const hits = [];
     for (const lb of labels) {
       if (!isVisible(lb)) continue;
-      const t = normText(lb.textContent || "").replace(/^\\*\\s*/, "").replace(/[:：\\s]+$/, "");
+      const t = normMatch((lb.textContent || "").replace(/^\\*\\s*/, "").replace(/[:：\\s]+$/, ""));
       if (t === clean || t.includes(clean)) {
         const item = lb.closest(".ant-form-item, .el-form-item, .ant-descriptions-item");
         if (item && isVisible(item)) {
@@ -154,24 +373,90 @@ export const BROWSER_HIGHLIGHT_FN_SOURCE = `(options = {}) => {
     return hits;
   }
 
-  function findByTableRow(rowText) {
-    const clean = rowText.trim();
+  function findBySectionTitle(titleText) {
+    const clean = normMatch(titleText);
     if (!clean) return [];
-    const rows = Array.from(document.querySelectorAll("tr.ant-table-row, .el-table__row, tbody tr"));
-    const matched = rows.filter((r) => isVisible(r) && normText(r.innerText || "").includes(clean));
+    const candidates = [];
+    for (const el of getAllEls()) {
+      if (!isVisible(el)) continue;
+      const r = el.getBoundingClientRect();
+      if (isFullPageContainer(r) || r.height < 28 || r.height > vh * 0.75) continue;
+      const txt = normMatch(el.innerText || "");
+      if (txt.startsWith(clean) || (el.querySelector("h1,h2,h3,h4,.ant-card-head-title,.el-card__header") && normMatch(el.querySelector("h1,h2,h3,h4,.ant-card-head-title,.el-card__header").textContent || "").includes(clean))) {
+        candidates.push({ el, area: r.width * r.height, len: txt.length });
+      }
+    }
+    candidates.sort((a, b) => a.area - b.area);
+    return candidates.length ? [candidates[0].el] : [];
+  }
+
+  function findByTableRow(rowText) {
+    const clean = normMatch(rowText);
+    if (!clean) return [];
+    const rows = queryDeep(document, "tr.ant-table-row, .el-table__row, tbody tr").filter(
+      (r) => !String(r.className || "").includes("measure") && isVisible(r)
+    );
+    const matched = rows.filter((r) => normMatch(r.innerText || "").includes(clean));
     if (matched.length <= 1) return matched;
-    // Handle AntD / ElementUI fixed-left + scroll + fixed-right split rows with same row index or key
-    return [ { union: matched.slice(0, 3) } ];
+    const firstKey = matched[0].getAttribute("data-row-key");
+    if (firstKey) {
+      const sameKey = matched.filter((r) => r.getAttribute("data-row-key") === firstKey);
+      return [{ union: sameKey }];
+    }
+    return [matched[0]];
+  }
+
+  function parseBoxShorthand(specStr, defaultLabel) {
+    // "box=x,y,w,h[:label]" or "x,y,w,h[:label]"
+    const body = specStr.startsWith("box=") ? specStr.slice(4).trim() : specStr.trim();
+    let coordPart = body;
+    let lbl = defaultLabel || "";
+    const colonIdx = body.indexOf(":");
+    if (colonIdx > 0) {
+      coordPart = body.slice(0, colonIdx).trim();
+      lbl = lbl || body.slice(colonIdx + 1).replace(/^:/, "").trim();
+    }
+    const nums = coordPart.split(",").map((n) => parseFloat(n.trim()));
+    if (nums.length !== 4 || nums.some((n) => Number.isNaN(n))) return null;
+    let [bx, by, bw, bh] = nums;
+    if (bx >= 0 && bx <= 1 && by >= 0 && by <= 1 && bw > 0 && bw <= 1 && bh > 0 && bh <= 1) {
+      bx *= vw; by *= vh; bw *= vw; bh *= vh;
+    }
+    return {
+      x: Math.max(2, Math.round(bx)),
+      y: Math.max(2, Math.round(by)),
+      w: Math.min(vw - 4, Math.round(bw)),
+      h: Math.min(vh - 4, Math.round(bh)),
+      category: "manual",
+      priority: 0,
+      label: lbl,
+      source: "box=" + coordPart,
+      text: ""
+    };
+  }
+
+  function resolveSingleSpecToElements(q) {
+    if (q.startsWith("text=")) return findByText(q.slice(5));
+    if (q.startsWith("field=")) return findByFieldLabel(q.slice(6));
+    if (q.startsWith("row=")) return findByTableRow(q.slice(4));
+    if (q.startsWith("section=")) return findBySectionTitle(q.slice(8));
+    const els = querySmart(q);
+    if (els.length > 1 && OVERLAY_CONTAINER_RE.test(q)) {
+      // Prefer topmost / last mounted active overlay (e.g. child Modal over parent Modal)
+      return [els[els.length - 1]];
+    }
+    return els;
   }
 
   const rawBoxes = [];
+  const unresolvedTargets = [];
 
-  function pushElement(item, category, label, source) {
+  function pushElement(item, category, priority, label, source, allowFullPage = false) {
     let rect;
     let textSample = "";
     if (item && item.union && Array.isArray(item.union)) {
       const rects = item.union.filter(isVisible).map((e) => e.getBoundingClientRect());
-      if (!rects.length) return;
+      if (!rects.length) return false;
       const left = Math.min(...rects.map((r) => r.left));
       const top = Math.min(...rects.map((r) => r.top));
       const right = Math.max(...rects.map((r) => r.right));
@@ -179,7 +464,9 @@ export const BROWSER_HIGHLIGHT_FN_SOURCE = `(options = {}) => {
       rect = { left, top, right, bottom, width: right - left, height: bottom - top };
       textSample = normText(item.union.map((e) => e.innerText || "").join(" ")).slice(0, 80);
     } else if (item instanceof Element) {
-      if (!isVisible(item)) return;
+      if (!isVisible(item)) return false;
+      const tag = item.tagName.toLowerCase();
+      if (!allowFullPage && (tag === "body" || tag === "html")) return false;
       if (options.scrollIntoView) {
         const r0 = item.getBoundingClientRect();
         if (r0.top < 0 || r0.bottom > vh) {
@@ -191,14 +478,16 @@ export const BROWSER_HIGHLIGHT_FN_SOURCE = `(options = {}) => {
       const val = (item instanceof HTMLInputElement || item instanceof HTMLTextAreaElement) ? item.value : "";
       textSample = normText(item.innerText || val || item.textContent || "").slice(0, 80);
     } else {
-      return;
+      return false;
     }
+
+    if (!allowFullPage && isFullPageContainer(rect)) return false;
 
     const x1 = Math.max(2, Math.round(rect.left - pad));
     const y1 = Math.max(2, Math.round(rect.top - pad));
     const x2 = Math.min(vw - 2, Math.round(rect.right + pad));
     const y2 = Math.min(vh - 2, Math.round(rect.bottom + pad));
-    if (x2 - x1 < 8 || y2 - y1 < 8) return;
+    if (x2 - x1 < 8 || y2 - y1 < 8) return false;
 
     rawBoxes.push({
       x: x1,
@@ -206,68 +495,104 @@ export const BROWSER_HIGHLIGHT_FN_SOURCE = `(options = {}) => {
       w: x2 - x1,
       h: y2 - y1,
       category: category || "key",
+      priority: typeof priority === "number" ? priority : 1,
       label: label || "",
       source: source || "",
       text: textSample
     });
+    return true;
   }
 
-  // 1. Explicit targets
-  for (const t of targets) {
-    const spec = typeof t === "string" ? { target: t } : (t || {});
-    const q = String(spec.target || spec.selector || "").trim();
-    const label = spec.label || "";
-    const cat = spec.category || "key";
-    if (!q) continue;
+  function processTargetList(list, basePriority) {
+    for (const t of list) {
+      const spec = typeof t === "string" ? { target: t } : (t || {});
+      const label = spec.label || "";
+      const cat = spec.category || "key";
 
-    if (spec.bbox && Array.isArray(spec.bbox) && spec.bbox.length === 4) {
-      const [bx, by, bw, bh] = spec.bbox.map(Number);
-      rawBoxes.push({ x: bx, y: by, w: bw, h: bh, category: cat, label, source: "bbox", text: "" });
-      continue;
-    }
+      if (spec.bbox && Array.isArray(spec.bbox) && spec.bbox.length === 4) {
+        const [bx, by, bw, bh] = spec.bbox.map(Number);
+        rawBoxes.push({ x: bx, y: by, w: bw, h: bh, category: "manual", priority: 0, label, source: "bbox", text: "" });
+        continue;
+      }
 
-    if (q.startsWith("text=")) {
-      for (const el of findByText(q.slice(5))) pushElement(el, cat, label, q);
-    } else if (q.startsWith("field=")) {
-      for (const el of findByFieldLabel(q.slice(6))) pushElement(el, cat, label, q);
-    } else if (q.startsWith("row=")) {
-      for (const el of findByTableRow(q.slice(4))) pushElement(el, cat, label, q);
-    } else {
-      try {
-        const els = Array.from(document.querySelectorAll(q)).filter(isVisible);
-        const limit = spec.all ? els.length : Math.min(els.length, 3);
-        for (let i = 0; i < limit; i++) {
-          pushElement(els[i], cat, label, q);
+      if (Array.isArray(spec.union) && spec.union.length > 0) {
+        const unionEls = [];
+        for (const sub of spec.union) {
+          const sq = String(sub || "").trim();
+          if (!sq) continue;
+          for (const hit of resolveSingleSpecToElements(sq)) {
+            if (hit instanceof Element) unionEls.push(hit);
+            else if (hit && Array.isArray(hit.union)) unionEls.push(...hit.union);
+          }
         }
-      } catch (e) {
-        for (const el of findByText(q)) pushElement(el, cat, label, "fallback-text:" + q);
+        if (unionEls.length > 0) {
+          pushElement({ union: unionEls }, cat, basePriority, label, "union", true);
+        }
+        continue;
+      }
+
+      const q = String(spec.target || spec.selector || "").trim();
+      if (!q) continue;
+
+      if (q.startsWith("box=")) {
+        const parsed = parseBoxShorthand(q, label);
+        if (parsed) rawBoxes.push(parsed);
+        continue;
+      }
+
+      const els = resolveSingleSpecToElements(q);
+      if (!els.length) {
+        unresolvedTargets.push({ target: q, label, category: cat });
+        continue;
+      }
+      const limit = spec.all ? els.length : Math.min(els.length, 3);
+      let pushedAny = false;
+      for (let i = 0; i < limit; i++) {
+        if (pushElement(els[i], cat, basePriority, label, q, false)) {
+          pushedAny = true;
+        }
+      }
+      if (!pushedAny) {
+        unresolvedTargets.push({ target: q, label, category: cat });
       }
     }
   }
 
+  // 1. Explicit targets
+  processTargetList(targets, 1);
+
   // 2. Presets (errors / prompts)
   if (presets.includes("errors")) {
     for (const sel of ERROR_SELECTORS) {
-      try {
-        for (const el of document.querySelectorAll(sel)) {
-          if (!isVisible(el)) continue;
-          pushElement(promoteToastOrField(el, "error"), "error", showLabels ? "报错" : "", sel);
-        }
-      } catch (e) {}
+      const isInlineField = sel.includes("form-item");
+      const prio = isInlineField ? 3 : 2;
+      const hits = querySmart(sel);
+      const ordered = OVERLAY_CONTAINER_RE.test(sel) ? hits.slice(-2) : hits;
+      for (const el of ordered) {
+        pushElement(promoteToastOrField(el, "error"), "error", prio, showLabels ? "报错" : "", sel, false);
+      }
     }
   }
   if (presets.includes("prompts")) {
     for (const sel of PROMPT_SELECTORS) {
-      try {
-        for (const el of document.querySelectorAll(sel)) {
-          if (!isVisible(el)) continue;
-          pushElement(promoteToastOrField(el, "prompt"), "prompt", showLabels ? "提示" : "", sel);
-        }
-      } catch (e) {}
+      const hits = querySmart(sel);
+      const ordered = OVERLAY_CONTAINER_RE.test(sel) ? hits.slice(-2) : hits;
+      for (const el of ordered) {
+        pushElement(promoteToastOrField(el, "prompt"), "prompt", 2, showLabels ? "提示" : "", sel, false);
+      }
     }
   }
 
-  // 3. Deduplicate & merge heavily overlapping / nested boxes
+  // 3. Single-pass fallbackTargets when nothing matched yet
+  if (rawBoxes.length === 0 && fallbackTargets.length > 0) {
+    for (const ft of fallbackTargets) {
+      const before = rawBoxes.length;
+      processTargetList([ft], 4);
+      if (rawBoxes.length > before) break;
+    }
+  }
+
+  // 4. Deduplicate & merge heavily overlapping / nested boxes
   function iouOrContained(a, b) {
     const ix1 = Math.max(a.x, b.x);
     const iy1 = Math.max(a.y, b.y);
@@ -286,37 +611,46 @@ export const BROWSER_HIGHLIGHT_FN_SOURCE = `(options = {}) => {
     };
   }
 
-  const finalBoxes = [];
+  const dedupedBoxes = [];
   for (const cand of rawBoxes) {
     let merged = false;
-    for (let i = 0; i < finalBoxes.length; i++) {
-      const ex = finalBoxes[i];
+    for (let i = 0; i < dedupedBoxes.length; i++) {
+      const ex = dedupedBoxes[i];
       const rel = iouOrContained(cand, ex);
       if (rel.iou > 0.65) {
+        if (cand.label && !ex.label) ex.label = cand.label;
         merged = true;
         break;
       }
-      // If one is a child error text inside a form-item or toast box of the same preset, keep outer container
-      if (cand.source !== "bbox" && ex.source !== "bbox" && cand.category === ex.category) {
+      if (cand.category !== "manual" && ex.category !== "manual" && cand.category === ex.category) {
         if (rel.aInB > 0.85 && ex.w * ex.h < vw * vh * 0.25) {
           merged = true;
           break;
         }
         if (rel.bInA > 0.85 && cand.w * cand.h < vw * vh * 0.25) {
-          finalBoxes[i] = cand;
+          dedupedBoxes[i] = cand;
           merged = true;
           break;
         }
       }
     }
-    if (!merged) finalBoxes.push(cand);
+    if (!merged) dedupedBoxes.push(cand);
   }
+
+  // Cap to maxBoxes ordered by priority (explicit targets -> toasts/modals -> inline form errors)
+  dedupedBoxes.sort((a, b) => (a.priority - b.priority) || (a.y - b.y) || (a.x - b.x));
+  const finalBoxes = dedupedBoxes.slice(0, maxBoxes).map(({ priority, ...rest }) => rest);
 
   if (options.boxesOnly || finalBoxes.length === 0) {
-    return { count: finalBoxes.length, viewport: { width: vw, height: vh }, boxes: finalBoxes };
+    return {
+      count: finalBoxes.length,
+      viewport: { width: vw, height: vh },
+      boxes: finalBoxes,
+      unresolved: unresolvedTargets
+    };
   }
 
-  // 4. Render crisp fixed SVG overlay
+  // 5. Render crisp fixed SVG overlay
   const svgNS = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(svgNS, "svg");
   svg.setAttribute("id", OVERLAY_ID);
@@ -343,7 +677,6 @@ export const BROWSER_HIGHLIGHT_FN_SOURCE = `(options = {}) => {
   }
 
   finalBoxes.forEach((b, idx) => {
-    // Contrast outer halo so red box pops on dark/red UI as well as white backgrounds
     const halo = document.createElementNS(svgNS, "rect");
     halo.setAttribute("x", String(b.x));
     halo.setAttribute("y", String(b.y));
@@ -421,7 +754,12 @@ export const BROWSER_HIGHLIGHT_FN_SOURCE = `(options = {}) => {
   });
 
   document.documentElement.appendChild(svg);
-  return { count: finalBoxes.length, viewport: { width: vw, height: vh }, boxes: finalBoxes };
+  return {
+    count: finalBoxes.length,
+    viewport: { width: vw, height: vh },
+    boxes: finalBoxes,
+    unresolved: unresolvedTargets
+  };
 }`;
 
 /**
